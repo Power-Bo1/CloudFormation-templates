@@ -1,0 +1,680 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Part 1: Network Infrastructure - VPCs, Subnets, Security Groups, NAT Gateways, and VPC Peering'
+
+Resources:
+  # ==================== VPC Configuration ====================
+  MainVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: Main-VPC
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  SecondaryVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.1.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: Secondary-VPC
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # ==================== Internet Gateways ====================
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: Main-IGW
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref MainVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  SecondaryInternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: Secondary-IGW
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  AttachSecondaryGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref SecondaryVPC
+      InternetGatewayId: !Ref SecondaryInternetGateway
+
+  # ==================== Public Subnets ====================
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MainVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Public-Subnet-1
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MainVPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Public-Subnet-2
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PublicSubnet3:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SecondaryVPC
+      CidrBlock: 10.1.1.0/24
+      AvailabilityZone: !Select [2, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Public-Subnet-3
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # ==================== Private Subnets ====================
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MainVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: Private-Subnet-1
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref MainVPC
+      CidrBlock: 10.0.4.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: Private-Subnet-2
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PrivateSubnet3:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SecondaryVPC
+      CidrBlock: 10.1.2.0/24
+      AvailabilityZone: !Select [2, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: Private-Subnet-3
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # ==================== NAT Gateways ====================
+  NATGateway1EIP:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: NAT-Gateway-1-EIP
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  NATGateway2EIP:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: NAT-Gateway-2-EIP
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  NATGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NATGateway1EIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: NAT-Gateway-1
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  NATGateway2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NATGateway2EIP.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: NAT-Gateway-2
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # ==================== Route Tables ====================
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref MainVPC
+      Tags:
+        - Key: Name
+          Value: Public-Route-Table
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref MainVPC
+      Tags:
+        - Key: Name
+          Value: Private-Route-Table-1
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NATGateway1
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable1
+
+  PrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref MainVPC
+      Tags:
+        - Key: Name
+          Value: Private-Route-Table-2
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NATGateway2
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable2
+
+  # Public Subnet 3 reaches the internet through the Secondary VPC's own internet gateway
+  PublicRouteTable3:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SecondaryVPC
+      Tags:
+        - Key: Name
+          Value: Public-Route-Table-3
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PublicRoute3:
+    Type: AWS::EC2::Route
+    DependsOn: AttachSecondaryGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable3
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref SecondaryInternetGateway
+
+  PublicSubnet3RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet3
+      RouteTableId: !Ref PublicRouteTable3
+
+  PrivateRouteTable3:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SecondaryVPC
+      Tags:
+        - Key: Name
+          Value: Private-Route-Table-3
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PrivateSubnet3RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet3
+      RouteTableId: !Ref PrivateRouteTable3
+
+  # ==================== VPC Peering ====================
+  VPCPeeringConnection:
+    Type: AWS::EC2::VPCPeeringConnection
+    Properties:
+      VpcId: !Ref MainVPC
+      PeerVpcId: !Ref SecondaryVPC
+      Tags:
+        - Key: Name
+          Value: Main-to-Secondary-Peering
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PeeringRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 10.1.0.0/16
+      VpcPeeringConnectionId: !Ref VPCPeeringConnection
+
+  PeeringRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 10.1.0.0/16
+      VpcPeeringConnectionId: !Ref VPCPeeringConnection
+
+  PeeringRoute3:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable3
+      DestinationCidrBlock: 10.0.0.0/16
+      VpcPeeringConnectionId: !Ref VPCPeeringConnection
+
+  # ==================== VPC Endpoints ====================
+  S3VPCEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref MainVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      RouteTableIds:
+        - !Ref PrivateRouteTable1
+        - !Ref PrivateRouteTable2
+      Tags:
+        - Key: Name
+          Value: S3-VPC-Endpoint-MainVPC
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  SecondaryS3VPCEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref SecondaryVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      RouteTableIds:
+        - !Ref PrivateRouteTable3
+      Tags:
+        - Key: Name
+          Value: S3-VPC-Endpoint-SecondaryVPC
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # ==================== Security Groups ====================
+  WebTierSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for web tier instances
+      VpcId: !Ref MainVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 10.0.0.0/16
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref EICEndpointSecurityGroup
+          Description: Allow SSH from EC2 Instance Connect Endpoint
+      Tags:
+        - Key: Name
+          Value: WebTier-SG
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  BackendSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for backend instances
+      VpcId: !Ref MainVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref WebTierSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref EICEndpointSecurityGroup
+          Description: Allow SSH from EC2 Instance Connect Endpoint
+      Tags:
+        - Key: Name
+          Value: Backend-SG
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Application Load Balancer
+      VpcId: !Ref MainVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: ALB-SG
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  VPCEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for VPC Endpoints
+      VpcId: !Ref MainVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.0.0.0/16
+      Tags:
+        - Key: Name
+          Value: VPCEndpoint-SG
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  SecondaryVPCEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Secondary VPC Endpoints
+      VpcId: !Ref SecondaryVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.1.0.0/16
+      Tags:
+        - Key: Name
+          Value: Secondary-VPCEndpoint-SG
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # EC2 Instance Connect Endpoint Security Group
+  EICEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for EC2 Instance Connect Endpoints
+      VpcId: !Ref MainVPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 10.0.0.0/16
+      Tags:
+        - Key: Name
+          Value: EIC-Endpoint-SG
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  SecondaryEICEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Secondary VPC EC2 Instance Connect Endpoints
+      VpcId: !Ref SecondaryVPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 10.1.0.0/16
+      Tags:
+        - Key: Name
+          Value: Secondary-EIC-Endpoint-SG
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # EC2 Instance Connect Endpoints. AWS allows only one per VPC (not adjustable), and one endpoint
+  # reaches instances in every subnet of its VPC: Private Subnet 1's covers the Main VPC, Private
+  # Subnet 3's covers the Secondary VPC.
+  PrivateSubnet1EICEndpoint:
+    Type: AWS::EC2::InstanceConnectEndpoint
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      SecurityGroupIds:
+        - !Ref EICEndpointSecurityGroup
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet1-EIC-Endpoint
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  PrivateSubnet3EICEndpoint:
+    Type: AWS::EC2::InstanceConnectEndpoint
+    Properties:
+      SubnetId: !Ref PrivateSubnet3
+      SecurityGroupIds:
+        - !Ref SecondaryEICEndpointSecurityGroup
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet3-EIC-Endpoint
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # Update WebTier SG to allow traffic from ALB
+  WebTierALBIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref WebTierSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+Outputs:
+  MainVPCId:
+    Description: Main VPC ID
+    Value: !Ref MainVPC
+    Export:
+      Name: Main-VPC-ID
+
+  SecondaryVPCId:
+    Description: Secondary VPC ID
+    Value: !Ref SecondaryVPC
+    Export:
+      Name: Secondary-VPC-ID
+
+  PublicSubnet1Id:
+    Description: Public Subnet 1 ID
+    Value: !Ref PublicSubnet1
+    Export:
+      Name: Public-Subnet-1-ID
+
+  PublicSubnet2Id:
+    Description: Public Subnet 2 ID
+    Value: !Ref PublicSubnet2
+    Export:
+      Name: Public-Subnet-2-ID
+
+  PrivateSubnet1Id:
+    Description: Private Subnet 1 ID
+    Value: !Ref PrivateSubnet1
+    Export:
+      Name: Private-Subnet-1-ID
+
+  PrivateSubnet2Id:
+    Description: Private Subnet 2 ID
+    Value: !Ref PrivateSubnet2
+    Export:
+      Name: Private-Subnet-2-ID
+
+  PrivateSubnet3Id:
+    Description: Private Subnet 3 ID
+    Value: !Ref PrivateSubnet3
+    Export:
+      Name: Private-Subnet-3-ID
+
+  WebTierSecurityGroupId:
+    Description: Web Tier Security Group ID
+    Value: !Ref WebTierSecurityGroup
+    Export:
+      Name: WebTier-SG-ID
+
+  BackendSecurityGroupId:
+    Description: Backend Security Group ID
+    Value: !Ref BackendSecurityGroup
+    Export:
+      Name: Backend-SG-ID
+
+  ALBSecurityGroupId:
+    Description: ALB Security Group ID
+    Value: !Ref ALBSecurityGroup
+    Export:
+      Name: ALB-SG-ID
+
+  EICEndpointSecurityGroupId:
+    Description: EC2 Instance Connect Endpoint Security Group ID (MainVPC)
+    Value: !Ref EICEndpointSecurityGroup
+    Export:
+      Name: EIC-Endpoint-SG-ID
+
+  SecondaryEICEndpointSecurityGroupId:
+    Description: EC2 Instance Connect Endpoint Security Group ID (SecondaryVPC)
+    Value: !Ref SecondaryEICEndpointSecurityGroup
+    Export:
+      Name: Secondary-EIC-Endpoint-SG-ID
+
+  PrivateSubnet1EICEndpointId:
+    Description: EC2 Instance Connect Endpoint ID (PrivateSubnet1)
+    Value: !Ref PrivateSubnet1EICEndpoint
+    Export:
+      Name: PrivateSubnet1-EIC-Endpoint-ID
+
+  PrivateSubnet3EICEndpointId:
+    Description: EC2 Instance Connect Endpoint ID (PrivateSubnet3)
+    Value: !Ref PrivateSubnet3EICEndpoint
+    Export:
+      Name: PrivateSubnet3-EIC-Endpoint-ID
+
+  S3VPCEndpointId:
+    Description: S3 VPC Endpoint ID (MainVPC)
+    Value: !Ref S3VPCEndpoint
+    Export:
+      Name: S3-VPC-Endpoint-MainVPC-ID
+
+  SecondaryS3VPCEndpointId:
+    Description: S3 VPC Endpoint ID (SecondaryVPC)
+    Value: !Ref SecondaryS3VPCEndpoint
+    Export:
+      Name: S3-VPC-Endpoint-SecondaryVPC-ID

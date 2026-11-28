@@ -1,0 +1,287 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Part 2: Storage and Lambda - S3 Buckets, Lambda Functions, and IAM Roles'
+
+Resources:
+  # ==================== IAM Roles ====================
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: Lambda-Execution-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Only what the two functions do: UploadTestImageFunction writes to uploads/, and
+              # ImageResizeFunction copies uploads/ objects into the destination bucket's processed/
+              - Sid: ReadAndWriteUploads
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::image-upload-bucket-${AWS::AccountId}/uploads/*'
+              - Sid: WriteProcessedFiles
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::lambda-destination-bucket-${AWS::AccountId}/processed/*'
+
+  # ==================== S3 Buckets ====================
+  LambdaDestinationBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'lambda-destination-bucket-${AWS::AccountId}'
+      # Private: Part 3's web tier shows these files through presigned URLs, which still work
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: Lambda-Destination-Bucket
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # Reject any request that doesn't use HTTPS (Security Hub control S3.5)
+  LambdaDestinationBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LambdaDestinationBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt LambdaDestinationBucket.Arn
+              - !Sub '${LambdaDestinationBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # ==================== Lambda Functions ====================
+  ImageResizeLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ImageResizeFunction
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import urllib.parse
+          
+          s3 = boto3.client('s3')
+          
+          def lambda_handler(event, context):
+              try:
+                  # Get the bucket and key from the event (S3 URL-encodes the key: a space arrives as "+")
+                  bucket = event['Records'][0]['s3']['bucket']['name']
+                  key = urllib.parse.unquote_plus(event['Records'][0]['s3']['object']['key'], encoding='utf-8')
+                  
+                  # Get destination bucket from environment variable
+                  destination_bucket = os.environ.get('DESTINATION_BUCKET')
+                  
+                  print(f"Processing file: {key} from bucket: {bucket}")
+                  
+                  # Copy the file to destination bucket with a 'processed-' prefix
+                  # (In a real scenario with PIL, this would resize the image)
+                  copy_source = {'Bucket': bucket, 'Key': key}
+                  destination_key = 'processed/' + key.split('/')[-1]
+                  
+                  s3.copy_object(
+                      CopySource=copy_source,
+                      Bucket=destination_bucket,
+                      Key=destination_key
+                  )
+                  
+                  print(f"File copied to {destination_bucket}/{destination_key}")
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps(f'File processed and copied to {destination_bucket}/{destination_key}')
+                  }
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  # Re-raise so Lambda records the failure and retries it (see ImageResizeLambdaEventConfig)
+                  raise
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          DESTINATION_BUCKET: !Ref LambdaDestinationBucket
+      Tags:
+        - Key: Name
+          Value: ImageResizeFunction
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  CreateBucketLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: UploadTestImageFunction
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          
+          s3 = boto3.client('s3')
+          
+          def lambda_handler(event, context):
+              try:
+                  # Get the upload bucket name from environment variable
+                  upload_bucket = os.environ.get('UPLOAD_BUCKET')
+                  
+                  # Create a simple test file with some content
+                  test_content = b'This is a test file that simulates an image upload. In production, this would be a real image file.'
+                  
+                  # Upload to the image-upload-bucket with the 'uploads/' prefix
+                  s3.put_object(
+                      Bucket=upload_bucket,
+                      Key='uploads/test-file.txt',
+                      Body=test_content,
+                      ContentType='text/plain'
+                  )
+                  
+                  print(f"Test file uploaded to {upload_bucket}/uploads/test-file.txt")
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps(f'Test file uploaded to {upload_bucket}/uploads/test-file.txt successfully! This will trigger the process function.')
+                  }
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps(f'Error: {str(e)}')
+                  }
+      Timeout: 30
+      Environment:
+        Variables:
+          UPLOAD_BUCKET: !Ref ImageUploadBucket
+      Tags:
+        - Key: Name
+          Value: UploadTestImageFunction
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ImageResizeLambda
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:s3:::image-upload-bucket-${AWS::AccountId}'
+      # Bucket ARNs have no account ID. SourceAccount stops a bucket with the same name in another
+      # account (if this one is ever deleted and the name taken) from invoking the function.
+      SourceAccount: !Ref AWS::AccountId
+
+  # Lambda Destinations for success/failure monitoring
+  ImageResizeLambdaEventConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref ImageResizeLambda
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 3600
+
+  ImageUploadBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LambdaInvokePermission
+    Properties:
+      BucketName: !Sub 'image-upload-bucket-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ImageResizeLambda.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+      Tags:
+        - Key: Name
+          Value: Image-Upload-Bucket
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # Reject any request that doesn't use HTTPS (Security Hub control S3.5)
+  ImageUploadBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ImageUploadBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ImageUploadBucket.Arn
+              - !Sub '${ImageUploadBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+Outputs:
+  ImageUploadBucketName:
+    Description: Image Upload S3 Bucket
+    Value: !Ref ImageUploadBucket
+    Export:
+      Name: Image-Upload-Bucket-Name
+
+  LambdaDestinationBucketName:
+    Description: Lambda Destination S3 Bucket
+    Value: !Ref LambdaDestinationBucket
+    Export:
+      Name: Lambda-Destination-Bucket-Name
+
+  ImageResizeLambdaArn:
+    Description: Image Resize Lambda Function ARN
+    Value: !GetAtt ImageResizeLambda.Arn
+    Export:
+      Name: ImageResize-Lambda-ARN
+
+  CreateBucketLambdaArn:
+    Description: Upload Test Image Lambda Function ARN
+    Value: !GetAtt CreateBucketLambda.Arn
+    Export:
+      Name: UploadTestImage-Lambda-ARN
+
+  LambdaExecutionRoleArn:
+    Description: Lambda Execution Role ARN
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: Lambda-Execution-Role-ARN

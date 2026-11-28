@@ -1,0 +1,1197 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Part 3: Compute and Monitoring - EC2, Auto Scaling, ALB, CloudWatch, IAM Groups'
+
+Parameters:
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 Key Pair for SSH access
+  
+  DatabaseBucketName:
+    Type: String
+    Description: Name of the S3 bucket the Database instance creates and uploads hello.txt to. S3 bucket names are global, so pick one no other AWS account uses (3-63 lowercase letters, numbers and hyphens, starting and ending with a letter or number)
+  
+  AlertEmail:
+    Type: String
+    Description: Email address for the Database health-check alerts and the budget alerts. Choose Confirm subscription in the email from SNS within 48 hours, and open the AWS Budgets verification link, while signed in to this account, within 12 hours
+    AllowedPattern: '^[^\s@]+@[^\s@]+\.[^\s@]+$'
+    ConstraintDescription: must be a valid email address, such as name@example.com
+
+Resources:
+  # ==================== IAM Roles and Groups ====================
+  # Web tier role: read-only access to the destination bucket (the gallery lists it and links to its files)
+  EC2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: EC2-Instance-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        # The bucket is Part 2's destination bucket, by name from its Lambda-Destination-Bucket-Name export
+        - PolicyName: Read-Destination-Bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListDestinationBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${DestinationBucketName}'
+                  - DestinationBucketName: !ImportValue Lambda-Destination-Bucket-Name
+              - Sid: ReadDestinationObjects
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${DestinationBucketName}/*'
+                  - DestinationBucketName: !ImportValue Lambda-Destination-Bucket-Name
+      Tags:
+        - Key: Name
+          Value: EC2-Instance-Role
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: EC2-Instance-Profile
+      Roles:
+        - !Ref EC2InstanceRole
+
+  # Database instance role: create its own bucket and upload into it, nothing else
+  DatabaseInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: Database-Instance-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Write-Database-Bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CreateDatabaseBucket
+                Effect: Allow
+                Action: s3:CreateBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${DatabaseBucketName}'
+              - Sid: UploadToDatabaseBucket
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${DatabaseBucketName}/*'
+      Tags:
+        - Key: Name
+          Value: Database-Instance-Role
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  DatabaseInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: Database-Instance-Profile
+      Roles:
+        - !Ref DatabaseInstanceRole
+
+  # IAM Groups
+  ITGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: IT-Group
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEC2FullAccess
+        - arn:aws:iam::aws:policy/AmazonS3FullAccess
+        - arn:aws:iam::aws:policy/AWSLambda_FullAccess
+
+  DevOpsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: DevOps-Group
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSLambda_FullAccess
+        - arn:aws:iam::aws:policy/IAMReadOnlyAccess
+
+  RnDGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: RnD-Group
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEC2ReadOnlyAccess
+        - arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+        - arn:aws:iam::aws:policy/AWSLambda_ReadOnlyAccess
+
+  # Until a user signs in with MFA, deny everything except setting up their own MFA device (and
+  # the password change forced at first sign-in). After adding a device, users sign out and back
+  # in with it to get their group's permissions. Based on AWS's example policy for managing your
+  # own MFA device on the Security credentials page. ${!aws:username} is Fn::Sub's escape for the
+  # IAM policy variable ${aws:username}, the signed-in user's name.
+  RequireMFAPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: Require-MFA
+      Description: Denies all actions except MFA setup and own password change unless signed in with MFA
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowViewAccountInfo
+            Effect: Allow
+            Action: iam:ListVirtualMFADevices
+            Resource: '*'
+          - Sid: AllowManageOwnVirtualMFADevice
+            Effect: Allow
+            Action: iam:CreateVirtualMFADevice
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:mfa/*'
+          - Sid: AllowManageOwnUserMFA
+            Effect: Allow
+            Action:
+              - iam:DeactivateMFADevice
+              - iam:EnableMFADevice
+              - iam:GetUser
+              - iam:GetMFADevice
+              - iam:ListMFADevices
+              - iam:ResyncMFADevice
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${!aws:username}'
+          - Sid: DenyAllExceptListedIfNoMFA
+            Effect: Deny
+            NotAction:
+              - iam:CreateVirtualMFADevice
+              - iam:EnableMFADevice
+              - iam:GetUser
+              - iam:ListMFADevices
+              - iam:ListVirtualMFADevices
+              - iam:ResyncMFADevice
+              - sts:GetSessionToken
+              # Added to AWS's example so the password change forced at first sign-in still works
+              - iam:ChangePassword
+              - iam:GetAccountPasswordPolicy
+            Resource: '*'
+            Condition:
+              BoolIfExists:
+                aws:MultiFactorAuthPresent: 'false'
+
+  # Initial console passwords, generated randomly by Secrets Manager so no password is written
+  # in this template. Users must replace theirs at first sign-in (PasswordResetRequired).
+  # ExcludeCharacters leaves only symbols from IAM's documented set: ! # $ % & ( ) * + - = @ [ ] ^ _ { | }
+  ITUserPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Name: !Sub '${AWS::StackName}/IT/initial-password'
+      Description: Initial console password for IAM user IT (the user replaces it at first sign-in)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "IT"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"'',./:;<>?\`~'
+        RequireEachIncludedType: true
+      Tags:
+        - Key: Name
+          Value: IT-Initial-Password
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  DevOpsUserPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Name: !Sub '${AWS::StackName}/DevOps/initial-password'
+      Description: Initial console password for IAM user DevOps (the user replaces it at first sign-in)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "DevOps"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"'',./:;<>?\`~'
+        RequireEachIncludedType: true
+      Tags:
+        - Key: Name
+          Value: DevOps-Initial-Password
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  RnDUserPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Name: !Sub '${AWS::StackName}/RnD/initial-password'
+      Description: Initial console password for IAM user RnD (the user replaces it at first sign-in)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "RnD"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"'',./:;<>?\`~'
+        RequireEachIncludedType: true
+      Tags:
+        - Key: Name
+          Value: RnD-Initial-Password
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  IT:
+    Type: AWS::IAM::User
+    Properties: 
+      UserName: "IT"
+      Groups: 
+        - !Ref ITGroup
+      # IAMUserChangePassword: lets the user set their own new password at first sign-in (and only their own)
+      # RequireMFAPolicy: blocks everything except MFA setup until the user signs in with MFA
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/IAMUserChangePassword
+        - !Ref RequireMFAPolicy
+      LoginProfile:
+        Password: !Sub '{{resolve:secretsmanager:${ITUserPasswordSecret}:SecretString:password}}'
+        PasswordResetRequired: true
+
+  DevOps:
+    Type: AWS::IAM::User
+    Properties: 
+      UserName: "DevOps"
+      Groups: 
+        - !Ref DevOpsGroup
+      # IAMUserChangePassword: lets the user set their own new password at first sign-in (and only their own)
+      # RequireMFAPolicy: blocks everything except MFA setup until the user signs in with MFA
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/IAMUserChangePassword
+        - !Ref RequireMFAPolicy
+      LoginProfile:
+        Password: !Sub '{{resolve:secretsmanager:${DevOpsUserPasswordSecret}:SecretString:password}}'
+        PasswordResetRequired: true
+
+  RnD:
+    Type: AWS::IAM::User
+    Properties: 
+      UserName: "RnD"
+      Groups: 
+        - !Ref RnDGroup
+      # IAMUserChangePassword: lets the user set their own new password at first sign-in (and only their own)
+      # RequireMFAPolicy: blocks everything except MFA setup until the user signs in with MFA
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/IAMUserChangePassword
+        - !Ref RequireMFAPolicy
+      LoginProfile:
+        Password: !Sub '{{resolve:secretsmanager:${RnDUserPasswordSecret}:SecretString:password}}'
+        PasswordResetRequired: true
+  
+  # ==================== MFA Cleanup on Stack Deletion ====================
+  # CloudFormation can't delete an IAM user that still has an MFA device. UserMFACleanup refers
+  # to the three users, so when the stack is deleted CloudFormation deletes it first, and its
+  # function removes the users' MFA devices. The function checks that the whole stack is being
+  # deleted, so it does nothing on create or update, or if it's removed or replaced in an update.
+  UserMFACleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 14
+      Tags:
+        - Key: Name
+          Value: User-MFA-Cleanup-Logs
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # The function's role: remove MFA devices from these three users only, check this stack's
+  # status, and write its own logs
+  UserMFACleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: User-MFA-Cleanup-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Remove-Stack-User-MFA-Devices
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RemoveMFAFromStackUsers
+                Effect: Allow
+                Action:
+                  - iam:ListMFADevices
+                  - iam:DeactivateMFADevice
+                Resource:
+                  - !GetAtt IT.Arn
+                  - !GetAtt DevOps.Arn
+                  - !GetAtt RnD.Arn
+              - Sid: DeleteAuthenticatorAppDevices
+                Effect: Allow
+                Action: iam:DeleteVirtualMFADevice
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:mfa/*'
+              - Sid: CheckStackIsBeingDeleted
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt UserMFACleanupLogGroup.Arn
+      Tags:
+        - Key: Name
+          Value: User-MFA-Cleanup-Role
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  UserMFACleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: User-MFA-Cleanup
+      Description: Removes the MFA devices of the IT, DevOps and RnD users when this stack is deleted
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt UserMFACleanupRole.Arn
+      Timeout: 300
+      LoggingConfig:
+        LogGroup: !Ref UserMFACleanupLogGroup
+      Code:
+        ZipFile: |
+          # Removes the stack's IAM users' MFA devices, but only while the whole stack is being deleted
+          import json
+          import threading
+          import time
+          import traceback
+          import urllib.request
+
+          import boto3
+          from botocore.config import Config
+
+          CONFIG = Config(retries={"max_attempts": 5, "mode": "standard"}, connect_timeout=5, read_timeout=15)
+          iam = boto3.client("iam", config=CONFIG)
+          cloudformation = boto3.client("cloudformation", config=CONFIG)
+          DELETING = ("DELETE_IN_PROGRESS", "ROLLBACK_IN_PROGRESS")
+
+
+          def send(event, status, reason):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason[:500],
+                  "PhysicalResourceId": event.get("PhysicalResourceId", "user-mfa-cleanup"),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+              }).encode()
+              request = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                               headers={"Content-Type": "", "Content-Length": str(len(body))})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  print(f"Sent {status} (HTTP {response.status}): {reason}")
+
+
+          def delete_virtual_device(serial):
+              for _ in range(3):
+                  try:
+                      iam.delete_virtual_mfa_device(SerialNumber=serial)
+                      print(f"Deleted {serial}")
+                      return
+                  except iam.exceptions.NoSuchEntityException:
+                      return
+                  except iam.exceptions.DeleteConflictException:
+                      time.sleep(3)  # can still show as assigned for a few seconds
+                  except Exception as error:  # not needed to delete the user
+                      print(f"Could not delete {serial}: {error}")
+                      return
+
+
+          def remove_mfa_devices(user):
+              try:
+                  serials = [d["SerialNumber"] for d in iam.list_mfa_devices(UserName=user)["MFADevices"]]
+              except iam.exceptions.NoSuchEntityException:
+                  return 0
+              for serial in serials:
+                  try:
+                      iam.deactivate_mfa_device(UserName=user, SerialNumber=serial)
+                      print(f"{user}: deactivated {serial}")
+                  except iam.exceptions.NoSuchEntityException:
+                      pass
+                  if ":mfa/" in serial:  # authenticator app: delete it too, not just unassign it
+                      delete_virtual_device(serial)
+              for _ in range(12):  # wait until IAM shows none, so DeleteUser succeeds
+                  try:
+                      if not iam.list_mfa_devices(UserName=user)["MFADevices"]:
+                          return len(serials)
+                  except iam.exceptions.NoSuchEntityException:
+                      return len(serials)
+                  time.sleep(5)
+              raise RuntimeError(f"{user} still has MFA devices after 60 seconds")
+
+
+          def run(event):
+              if event["RequestType"] != "Delete":
+                  return f"Nothing to do on {event['RequestType']}"
+              status = cloudformation.describe_stacks(StackName=event["StackId"])["Stacks"][0]["StackStatus"]
+              if status not in DELETING:
+                  return f"Stack is {status}, not being deleted: MFA devices left in place"
+              removed = sum(remove_mfa_devices(user) for user in event["ResourceProperties"]["UserNames"])
+              return f"Removed {removed} MFA device(s)"
+
+
+          def handler(event, context):
+              print(json.dumps({k: v for k, v in event.items() if k != "ResponseURL"}))
+              lock, sent = threading.Lock(), []
+
+              def respond(status, reason):
+                  with lock:
+                      if not sent:
+                          send(event, status, reason)
+                          sent.append(status)
+
+              # Answer before Lambda's own timeout, so CloudFormation is never left waiting
+              timer = threading.Timer(max(context.get_remaining_time_in_millis() / 1000 - 15, 1),
+                                      respond, ("FAILED", "Timed out; see the function's logs"))
+              timer.daemon = True
+              timer.start()
+              try:
+                  status, reason = "SUCCESS", run(event)
+              except Exception as error:
+                  traceback.print_exc()
+                  status, reason = "FAILED", f"{type(error).__name__}: {error}"
+              timer.cancel()
+              respond(status, reason)
+      Tags:
+        - Key: Name
+          Value: User-MFA-Cleanup
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # IT and DevOps have full Lambda access (AWSLambda_FullAccess), which would let them change this
+  # function's code, or give its role to a function of their own, and use it to remove other users'
+  # MFA. This denies all three groups every action on the function, and passing its role.
+  ProtectUserMFACleanupPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: Protect-User-MFA-Cleanup
+      Description: Stops the IT, DevOps and RnD groups from changing, invoking or reusing the MFA cleanup function and its role
+      Groups:
+        - !Ref ITGroup
+        - !Ref DevOpsGroup
+        - !Ref RnDGroup
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyMFACleanupFunction
+            Effect: Deny
+            Action: lambda:*
+            Resource:
+              - !GetAtt UserMFACleanupFunction.Arn
+              - !Sub '${UserMFACleanupFunction.Arn}:*'
+          - Sid: DenyPassingMFACleanupRole
+            Effect: Deny
+            Action: iam:PassRole
+            Resource: !GetAtt UserMFACleanupRole.Arn
+
+  UserMFACleanup:
+    Type: Custom::UserMFACleanup
+    Properties:
+      ServiceToken: !GetAtt UserMFACleanupFunction.Arn
+      # CloudFormation stops waiting for an answer after 15 minutes instead of the default hour
+      ServiceTimeout: 900
+      UserNames:
+        - !Ref IT
+        - !Ref DevOps
+        - !Ref RnD
+
+  # ==================== Database EC2 Instance ====================
+  DatabaseInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      KeyName: !Ref KeyPairName
+      IamInstanceProfile: !Ref DatabaseInstanceProfile
+      SubnetId: !ImportValue Private-Subnet-1-ID
+      SecurityGroupIds:
+        - !ImportValue Backend-SG-ID
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # ==================== Automatic security updates (same as the web tier) ====================
+            # dnf can fail at first boot (rpm lock held by another process, network not ready yet),
+            # so retry a few times. A failure here only logs a warning; the S3 steps below still run.
+            dnf_retry() {
+              local i
+              for i in 1 2 3 4 5; do
+                if dnf -y "$@"; then return 0; fi
+                echo "WARNING: dnf $* failed (attempt $i of 5)"
+                sleep 20
+              done
+              return 1
+            }
+
+            # AL2023 pins dnf to the AMI's release. "latest" gives AL2-style rolling updates,
+            # so the upgrade below and dnf-automatic actually receive new patches.
+            mkdir -p /etc/dnf/vars
+            echo latest > /etc/dnf/vars/releasever
+
+            dnf_retry upgrade || echo "WARNING: dnf upgrade failed"
+            if dnf_retry install dnf-automatic; then
+              sed -i -e 's/^upgrade_type = .*/upgrade_type = security/' \
+                     -e 's/^apply_updates = .*/apply_updates = yes/' /etc/dnf/automatic.conf
+              systemctl enable --now dnf-automatic-install.timer
+            else
+              echo "WARNING: could not install dnf-automatic"
+            fi
+
+            # ==================== S3 ====================
+            # Same bucket for both commands; pin the region so it is created in this stack's region
+            BUCKET=${DatabaseBucketName}
+            aws s3 mb "s3://$BUCKET" --region ${AWS::Region}
+            echo "Hello, World!" > hello.txt
+            aws s3 cp hello.txt "s3://$BUCKET/" --region ${AWS::Region}
+      Tags:
+        - Key: Name
+          Value: Database-Instance
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # ==================== Application Load Balancer ====================
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: Main-ALB
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        - !ImportValue Public-Subnet-1-ID
+        - !ImportValue Public-Subnet-2-ID
+      SecurityGroups:
+        - !ImportValue ALB-SG-ID
+      Tags:
+        - Key: Name
+          Value: Main-ALB
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: WebTier-TG
+      Port: 80
+      Protocol: HTTP
+      VpcId: !ImportValue Main-VPC-ID
+      HealthCheckEnabled: true
+      HealthCheckPath: /
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetType: instance
+      Tags:
+        - Key: Name
+          Value: WebTier-TargetGroup
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+  # ==================== Launch Template ====================
+  WebTierLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: WebTier-LaunchTemplate
+      LaunchTemplateData:
+        ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+        InstanceType: t3.micro
+        KeyName: !Ref KeyPairName
+        IamInstanceProfile:
+          Arn: !GetAtt EC2InstanceProfile.Arn
+        SecurityGroupIds:
+          - !ImportValue WebTier-SG-ID
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        UserData:
+          Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > /var/log/userdata.log 2>&1
+            set -euo pipefail
+            set -x
+            umask 022
+
+            # dnf can fail at first boot (rpm lock held by another process, network not ready yet),
+            # so retry instead of failing the whole setup
+            dnf_retry() {
+              local i
+              for i in 1 2 3 4 5; do
+                if dnf -y "$@"; then return 0; fi
+                echo "WARNING: dnf $* failed (attempt $i of 5)"
+                sleep 20
+              done
+              return 1
+            }
+
+            # AL2023 pins dnf to the AMI's release. "latest" gives AL2-style rolling updates,
+            # so the upgrade below and dnf-automatic actually receive new patches.
+            mkdir -p /etc/dnf/vars
+            echo latest > /etc/dnf/vars/releasever
+
+            # Update and install packages (mod_ssl = HTTPS, dnf-automatic = automatic security updates,
+            # cronie = cron, which AL2023 does not install by default)
+            dnf_retry upgrade
+            dnf_retry install httpd mod_ssl openssl python3 cronie dnf-automatic
+
+            # boto3 from the AL2023 repo (signed by AWS, updated by dnf); PyPI only as a fallback
+            dnf -y install python3-boto3 || { dnf_retry install python3-pip && pip3 install boto3; }
+
+            # ==================== Automatic security updates ====================
+            sed -i -e 's/^upgrade_type = .*/upgrade_type = security/' \
+                   -e 's/^apply_updates = .*/apply_updates = yes/' /etc/dnf/automatic.conf
+            systemctl enable --now dnf-automatic-install.timer
+
+            # ==================== HTTPS: self-signed certificate ====================
+            mkdir -p /etc/httpd/ssl
+            (umask 077; openssl req -x509 -noenc -days 365 -newkey rsa:2048 \
+              -keyout /etc/httpd/ssl/apache-selfsigned.key \
+              -out /etc/httpd/ssl/apache-selfsigned.crt \
+              -subj "/C=US/ST=State/L=City/O=Organization/CN=localhost")
+            chmod 600 /etc/httpd/ssl/apache-selfsigned.key
+            chmod 644 /etc/httpd/ssl/apache-selfsigned.crt
+
+            # ==================== Apache hardening ====================
+            # No HTTP->HTTPS redirect on the instance: the ALB forwards and health-checks on
+            # HTTP:80, so a redirect would mark every instance unhealthy. Redirect on the ALB.
+            cat > /etc/httpd/conf.d/security.conf << 'EOF'
+            # Hide Apache version, disable TRACE
+            ServerTokens Prod
+            ServerSignature Off
+            TraceEnable Off
+
+            # Security headers
+            Header always set X-Frame-Options "DENY"
+            Header always set X-Content-Type-Options "nosniff"
+            Header always set X-XSS-Protection "1; mode=block"
+            Header always set Referrer-Policy "strict-origin-when-cross-origin"
+            Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';"
+            Header always set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+            Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+            # Web root: no directory listing, no .htaccess, only GET/HEAD/POST (HEAD counts as GET)
+            <Directory "/var/www/html">
+                Options -Indexes +FollowSymLinks
+                AllowOverride None
+                Require method GET POST
+            </Directory>
+            EOF
+
+            # Replace the stock ssl.conf so there is a single :443 vhost with these settings
+            cat > /etc/httpd/conf.d/ssl.conf << 'EOF'
+            Listen 443 https
+            SSLSessionCache shmcb:/run/httpd/sslcache(512000)
+            SSLSessionCacheTimeout 300
+
+            <VirtualHost *:443>
+                ServerName localhost
+                DocumentRoot /var/www/html
+
+                SSLEngine on
+                SSLCertificateFile /etc/httpd/ssl/apache-selfsigned.crt
+                SSLCertificateKeyFile /etc/httpd/ssl/apache-selfsigned.key
+                SSLProtocol -all +TLSv1.2 +TLSv1.3
+                SSLCipherSuite HIGH:!aNULL:!MD5:!3DES
+                SSLHonorCipherOrder on
+
+                ErrorLog /var/log/httpd/ssl_error_log
+                CustomLog /var/log/httpd/ssl_access_log combined
+            </VirtualHost>
+            EOF
+
+            # Remove the Apache test page and /icons/ (both reveal server details)
+            : > /etc/httpd/conf.d/welcome.conf
+            : > /etc/httpd/conf.d/autoindex.conf
+
+            # Web content stays owned by root: Apache only needs to read it
+            chown -R root:root /var/www/html
+            chmod 755 /var/www/html
+
+            # No fail2ban: AL2023 has no package for it, and its SSH already accepts keys only (no passwords)
+
+            # ==================== Gallery ====================
+            # Get the AWS region
+            TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            REGION=$(curl -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/region)
+
+            # Create the gallery builder script
+            cat > /usr/local/bin/build_gallery.py << 'PYEOF'
+            #!/usr/bin/env python3
+            import os
+            import sys
+            import boto3
+            from botocore.exceptions import ClientError, NoCredentialsError
+            from datetime import datetime
+
+            DEST_BUCKET = os.environ.get("DEST_BUCKET", "${DestinationBucketName}")
+            REGION = os.environ.get("AWS_REGION", "us-east-1")
+            PREFIX = "processed/"
+
+            def main():
+                html = []
+                html.append("<!DOCTYPE html>")
+                html.append("<html><head>")
+                html.append("<title>File Access Portal</title>")
+                html.append("<style>")
+                html.append("body { font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }")
+                html.append("h1 { color: #333; }")
+                html.append(".container { max-width: 900px; margin: 0 auto; background: white; padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }")
+                html.append(".info { background: #e7f3ff; padding: 15px; border-radius: 4px; margin-bottom: 20px; }")
+                html.append(".error { background: #ffe7e7; padding: 15px; border-radius: 4px; margin-bottom: 20px; color: #c00; }")
+                html.append(".success { background: #e7ffe7; padding: 15px; border-radius: 4px; margin-bottom: 20px; color: #060; }")
+                html.append("ul { list-style-type: none; padding: 0; }")
+                html.append("li { padding: 10px; border-bottom: 1px solid #eee; }")
+                html.append("li:hover { background: #f9f9f9; }")
+                html.append("a { color: #0066cc; text-decoration: none; }")
+                html.append("a:hover { text-decoration: underline; }")
+                html.append(".file-info { color: #666; font-size: 0.9em; margin-left: 10px; }")
+                html.append(".timestamp { color: #999; font-size: 0.8em; }")
+                html.append("</style>")
+                html.append("</head><body>")
+                html.append("<div class='container'>")
+                html.append("<h1>&#128193; File Access Portal</h1>")
+                html.append(f"<p class='timestamp'>Last updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>")
+                
+                try:
+                    s3 = boto3.client("s3", region_name=REGION)
+                    
+                    # First check if bucket exists and is accessible
+                    try:
+                        s3.head_bucket(Bucket=DEST_BUCKET)
+                    except ClientError as e:
+                        error_code = e.response['Error']['Code']
+                        if error_code == '404':
+                            html.append(f"<div class='error'><strong>Error:</strong> Bucket '{DEST_BUCKET}' does not exist.</div>")
+                        elif error_code == '403':
+                            html.append(f"<div class='error'><strong>Error:</strong> Access denied to bucket '{DEST_BUCKET}'. Check IAM permissions.</div>")
+                        else:
+                            html.append(f"<div class='error'><strong>Error:</strong> {str(e)}</div>")
+                        html.append("</div></body></html>")
+                        with open("/var/www/html/index.html", "w") as f:
+                            f.write("\n".join(html))
+                        return
+                    
+                    html.append(f"<div class='info'><strong>Bucket:</strong> {DEST_BUCKET}<br><strong>Prefix:</strong> {PREFIX}</div>")
+                    
+                    # List objects
+                    resp = s3.list_objects_v2(Bucket=DEST_BUCKET, Prefix=PREFIX)
+                    items = resp.get("Contents", [])
+                    
+                    # Filter out the prefix itself
+                    items = [obj for obj in items if not obj["Key"].endswith("/")]
+                    
+                    if not items:
+                        html.append("<div class='info'>")
+                        html.append("<p><strong>No processed files yet.</strong></p>")
+                        html.append("<p>Upload files to your source bucket under the <code>uploads/</code> prefix to see them processed here.</p>")
+                        html.append("</div>")
+                        
+                        # Also list root level to show any files
+                        root_resp = s3.list_objects_v2(Bucket=DEST_BUCKET, MaxKeys=20)
+                        root_items = root_resp.get("Contents", [])
+                        if root_items:
+                            html.append("<h2>All Files in Bucket (showing first 20)</h2>")
+                            html.append("<ul>")
+                            for obj in root_items:
+                                key = obj["Key"]
+                                if key.endswith("/"):
+                                    continue
+                                size = obj.get("Size", 0)
+                                size_str = f"{size:,} bytes" if size < 1024 else f"{size/1024:.1f} KB"
+                                url = s3.generate_presigned_url('get_object', Params={'Bucket': DEST_BUCKET, 'Key': key}, ExpiresIn=3600)
+                                html.append(f'<li><a href="{url}" target="_blank">{key}</a><span class="file-info">({size_str})</span></li>')
+                            html.append("</ul>")
+                    else:
+                        html.append(f"<div class='success'><strong>Found {len(items)} processed file(s)</strong></div>")
+                        html.append("<ul>")
+                        for obj in items:
+                            key = obj["Key"]
+                            size = obj.get("Size", 0)
+                            size_str = f"{size:,} bytes" if size < 1024 else f"{size/1024:.1f} KB"
+                            last_modified = obj.get("LastModified", "")
+                            # Generate presigned URL for private bucket access
+                            url = s3.generate_presigned_url('get_object', Params={'Bucket': DEST_BUCKET, 'Key': key}, ExpiresIn=3600)
+                            html.append(f'<li><a href="{url}" target="_blank">{key}</a><span class="file-info">({size_str})</span></li>')
+                        html.append("</ul>")
+                        
+                except NoCredentialsError:
+                    html.append("<div class='error'><strong>Error:</strong> No AWS credentials found. Ensure the EC2 instance has an IAM role with S3 access.</div>")
+                except Exception as e:
+                    html.append(f"<div class='error'><strong>Error:</strong> {str(e)}</div>")
+                
+                html.append("</div></body></html>")
+                
+                with open("/var/www/html/index.html", "w") as f:
+                    f.write("\n".join(html))
+                print("Gallery page updated successfully")
+
+            if __name__ == "__main__":
+                main()
+            PYEOF
+
+            chmod +x /usr/local/bin/build_gallery.py
+
+            # Set environment variables
+            echo "export DEST_BUCKET=${DestinationBucketName}" > /etc/profile.d/gallery_env.sh
+            echo "export AWS_REGION=$REGION" >> /etc/profile.d/gallery_env.sh
+            source /etc/profile.d/gallery_env.sh
+
+            # Build the page now, before Apache starts (cron retries every minute if this fails)
+            DEST_BUCKET=${DestinationBucketName} AWS_REGION=$REGION python3 /usr/local/bin/build_gallery.py || echo "WARNING: first gallery build failed"
+
+            # ==================== SELinux ====================
+            # AL2023 ships SELinux in permissive mode (files are already labeled). Switch to enforcing,
+            # now and after reboots. Apache starts after this, so an SELinux problem shows up at launch.
+            if command -v getenforce > /dev/null && [ "$(getenforce)" = "Permissive" ]; then
+              setenforce 1
+              sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
+            fi
+
+            # ==================== Start Apache ====================
+            httpd -t
+            systemctl enable --now httpd
+
+            # Set up cron job to refresh every minute
+            cat > /etc/cron.d/build_gallery << 'CRONEOF'
+            * * * * * root DEST_BUCKET=${DestinationBucketName} AWS_REGION=$(curl -s -H "X-aws-ec2-metadata-token: $(curl -s -X PUT 'http://169.254.169.254/latest/api/token' -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600')" http://169.254.169.254/latest/meta-data/placement/region) python3 /usr/local/bin/build_gallery.py >> /var/log/gallery.log 2>&1
+            CRONEOF
+
+            chmod 0644 /etc/cron.d/build_gallery
+            systemctl enable --now crond
+
+            echo "UserData script completed"
+          - DestinationBucketName: !ImportValue Lambda-Destination-Bucket-Name
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: WebTier-Instance
+              - Key: Environment
+                Value: Production
+              - Key: Project
+                Value: CloudArchitecture
+
+  # ==================== Auto Scaling Group ====================
+  WebTierAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: WebTier-ASG
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebTierLaunchTemplate
+        Version: !GetAtt WebTierLaunchTemplate.LatestVersionNumber
+      MinSize: 2
+      MaxSize: 5
+      DesiredCapacity: 2
+      VPCZoneIdentifier:
+        - !ImportValue Private-Subnet-1-ID
+        - !ImportValue Private-Subnet-2-ID
+      TargetGroupARNs:
+        - !Ref ALBTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: WebTier-ASG
+          PropagateAtLaunch: true
+        - Key: Environment
+          Value: Production
+          PropagateAtLaunch: true
+        - Key: Project
+          Value: CloudArchitecture
+          PropagateAtLaunch: true
+
+  # ==================== Auto Scaling Policies ====================
+  ScaleUpPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebTierAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 50.0
+
+  # ==================== CloudWatch Alarms ====================
+  ScaleOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ScaleOut-Alarm
+      AlarmDescription: Alarm when CPU exceeds 70%
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref WebTierAutoScalingGroup
+      Tags:
+        - Key: Name
+          Value: ScaleOut-Alarm
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  ScaleInAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ScaleIn-Alarm
+      AlarmDescription: Alarm when CPU is below 30%
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 30
+      ComparisonOperator: LessThanThreshold
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref WebTierAutoScalingGroup
+      Tags:
+        - Key: Name
+          Value: ScaleIn-Alarm
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # ==================== Database Instance Health Checks ====================
+  # EC2 status checks, evaluated every minute. AWS-side (hardware/network) failure: recover the
+  # instance onto healthy hardware, keeping its instance ID, private IP and disk. OS-level
+  # failure: reboot it. Reboot waits 3 minutes vs. 2 for recover so the two actions don't race.
+  DatabaseSystemStatusAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: Database-SystemStatusCheck-Alarm
+      AlarmDescription: Recover the Database instance when its EC2 system status check fails
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref DatabaseInstance
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions:
+        - !Sub 'arn:${AWS::Partition}:automate:${AWS::Region}:ec2:recover'
+        - !Ref DatabaseAlertsTopic
+      OKActions:
+        - !Ref DatabaseAlertsTopic
+      Tags:
+        - Key: Name
+          Value: Database-SystemStatusCheck-Alarm
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  DatabaseInstanceStatusAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: Database-InstanceStatusCheck-Alarm
+      AlarmDescription: Reboot the Database instance when its EC2 instance status check fails
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_Instance
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref DatabaseInstance
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions:
+        - !Sub 'arn:${AWS::Partition}:automate:${AWS::Region}:ec2:reboot'
+        - !Ref DatabaseAlertsTopic
+      OKActions:
+        - !Ref DatabaseAlertsTopic
+      Tags:
+        - Key: Name
+          Value: Database-InstanceStatusCheck-Alarm
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  # Email alerts for the two alarms above: an email when an alarm fires (as its recover or reboot
+  # action starts) and when it's back to OK. AWS first emails AlertEmail a link, and alerts only
+  # arrive after you choose Confirm subscription (within 48 hours). Not KMS-encrypted on purpose:
+  # alarms can't publish to a topic that uses the AWS managed SNS key.
+  DatabaseAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: Database-Health-Alerts
+      DisplayName: Database Alerts
+      Tags:
+        - Key: Name
+          Value: Database-Health-Alerts
+        - Key: Environment
+          Value: Production
+        - Key: Project
+          Value: CloudArchitecture
+
+  DatabaseAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DatabaseAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Only these two alarms can publish to the topic. If you point another alarm at it, add its ARN.
+  DatabaseAlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref DatabaseAlertsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowDatabaseAlarmsToPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref DatabaseAlertsTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn:
+                  - !GetAtt DatabaseSystemStatusAlarm.Arn
+                  - !GetAtt DatabaseInstanceStatusAlarm.Arn
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # ==================== AWS Budgets ====================
+  # $100 monthly cost budgets for the whole account, emailing AlertEmail when actual spend passes
+  # 50%, 75% and 90%. If the address isn't verified in this account yet, AWS Budgets first emails it
+  # a verification link (valid 12 hours, opened while signed in to this account); one verification
+  # covers all three. No BudgetName on purpose: CloudFormation changes a budget's email by replacing
+  # the budget, which it can't do with a fixed name, so AWS generates the names.
+  Budget50Percent:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 100
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+  Budget75Percent:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 100
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 75
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+  Budget90Percent:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 100
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 90
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+Outputs:
+  LoadBalancerDNS:
+    Description: Application Load Balancer DNS Name
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: ALB-DNS-Name
+
+  DatabaseInstanceId:
+    Description: Database EC2 Instance ID
+    Value: !Ref DatabaseInstance
+    Export:
+      Name: Database-Instance-ID
+
+  DatabasePrivateIP:
+    Description: Database EC2 Instance Private IP
+    Value: !GetAtt DatabaseInstance.PrivateIp
+    Export:
+      Name: Database-Private-IP
+
+  AutoScalingGroupName:
+    Description: Auto Scaling Group Name
+    Value: !Ref WebTierAutoScalingGroup
+    Export:
+      Name: WebTier-ASG-Name
